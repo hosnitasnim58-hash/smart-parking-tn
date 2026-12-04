@@ -1,70 +1,109 @@
 import os
 import re
-
-try:
-    import cv2
-    import numpy as np
-except ImportError:
-    cv2 = None
-    np = None
+import cv2
 
 try:
     import pytesseract
-    pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 except ImportError:
     pytesseract = None
 
 
-def detect_and_read_plate(image_path):
-    """
-    يكشف السيارة واللوحة، يحسّن جودة الصورة، ويحاول قراءة رقم اللوحة التونسية.
-    يرجع قاموساً: {"plate": str, "annotated_path": str, "car_detected": bool}
-    """
-    if not image_path or not os.path.exists(image_path):
-        return {"plate": "", "annotated_path": image_path, "car_detected": False}
+def _load_car_cascade():
+    cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_car.xml")
+    if os.path.exists(cascade_path):
+        cascade = cv2.CascadeClassifier(cascade_path)
+        if not cascade.empty():
+            return cascade
+    return None
 
-    annotated_path = image_path
-    car_detected = False
+
+def detect_car_and_plate(image_path_or_frame):
+    if isinstance(image_path_or_frame, str):
+        frame = cv2.imread(image_path_or_frame)
+    else:
+        frame = image_path_or_frame
+
+    if frame is None:
+        return {
+            "car_detected": False,
+            "car_box": None,
+            "plate_text": "",
+            "plate_crop": None,
+            "annotated_frame": None,
+        }
+
+    annotated = frame.copy()
+    height, width = annotated.shape[:2]
+    car_cascade = _load_car_cascade()
+    gray = cv2.cvtColor(annotated, cv2.COLOR_BGR2GRAY)
+
+    car_box = None
+    if car_cascade is not None:
+        cars = car_cascade.detectMultiScale(
+            gray,
+            scaleFactor=1.1,
+            minNeighbors=3,
+            minSize=(max(80, width // 6), max(80, height // 6)),
+        )
+        if len(cars) > 0:
+            x, y, w, h = max(cars, key=lambda box: box[2] * box[3])
+            car_box = (int(x), int(y), int(w), int(h))
+
+    if car_box is None:
+        x = int(width * 0.15)
+        y = int(height * 0.20)
+        w = int(width * 0.70)
+        h = int(height * 0.65)
+        car_box = (x, y, w, h)
+
+    cx, cy, cw, ch = car_box
+    cv2.rectangle(annotated, (cx, cy), (cx + cw, cy + ch), (0, 200, 0), 3)
+
+    plate_y1 = cy + int(ch * 0.55)
+    plate_y2 = cy + int(ch * 0.92)
+    plate_x1 = cx + int(cw * 0.20)
+    plate_x2 = cx + int(cw * 0.80)
+
+    plate_crop = annotated[
+        max(0, plate_y1):min(height, plate_y2),
+        max(0, plate_x1):min(width, plate_x2),
+    ]
+
     plate_text = ""
+    if plate_crop is not None and plate_crop.size > 0:
+        cv2.rectangle(
+            annotated,
+            (max(0, plate_x1), max(0, plate_y1)),
+            (min(width, plate_x2), min(height, plate_y2)),
+            (255, 165, 0),
+            2,
+        )
 
-    if cv2 is not None and np is not None:
-        img = cv2.imread(image_path)
-        if img is not None:
-            h, w = img.shape[:2]
-            x1, y1 = int(w * 0.12), int(h * 0.15)
-            x2, y2 = int(w * 0.88), int(h * 0.88)
-            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 0), 3)
-            car_detected = True
+        plate_gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
+        plate_resized = cv2.resize(
+            plate_gray, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC
+        )
+        plate_denoised = cv2.bilateralFilter(plate_resized, 9, 75, 75)
+        _, plate_thresh = cv2.threshold(
+            plate_denoised, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
 
-            px1, py1 = int(w * 0.25), int(h * 0.55)
-            px2, py2 = int(w * 0.75), int(h * 0.82)
-            plate_crop = img[py1:py2, px1:px2]
-
-            if plate_crop.size > 0:
-                cv2.rectangle(img, (px1, py1), (px2, py2), (255, 140, 0), 2)
-
-                if pytesseract is not None:
-                    gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
-                    gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    try:
-                        raw_text = pytesseract.image_to_string(
-                            thresh,
-                            config="--psm 7 -c tessedit_char_whitelist=0123456789TUNS تونس"
-                        )
-                        cleaned = re.sub(r"[^0-9A-Za-z\u0600-\u06FF\s-]", "", raw_text).strip()
-                        cleaned = " ".join(cleaned.split())
-                        if len(cleaned) >= 3:
-                            plate_text = cleaned
-                    except Exception:
-                        plate_text = ""
-
-            os.makedirs("temp_scans", exist_ok=True)
-            annotated_path = os.path.join("temp_scans", "detected_" + os.path.basename(image_path))
-            cv2.imwrite(annotated_path, img)
+        if pytesseract is not None:
+            try:
+                raw_text = pytesseract.image_to_string(
+                    plate_thresh,
+                    config="--psm 7 -c tessedit_char_whitelist=0123456789TUNS",
+                )
+                cleaned = re.sub(r"[^A-Z0-9]", "", raw_text.upper())
+                if cleaned:
+                    plate_text = cleaned
+            except Exception:
+                plate_text = ""
 
     return {
-        "plate": plate_text,
-        "annotated_path": annotated_path,
-        "car_detected": car_detected,
+        "car_detected": True,
+        "car_box": car_box,
+        "plate_text": plate_text,
+        "plate_crop": plate_crop,
+        "annotated_frame": annotated,
     }
